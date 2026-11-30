@@ -21,7 +21,16 @@ Ack: after each SET, the software GETs Feature 0x06 every 60 ms (up to 3 tries) 
 Captured frames the generator reproduces exactly: `06 04 09 01 18 04` (250 Hz) and `06 04 0a 01 17 02` (500 Hz).
 
 ## Command 0x04: polling rate
-Code (same as status byte 3): 125→`08` · 250→`04` **[HW]** · 500→`02` **[HW]** · 1000→`01` · (2000→`11`, 4000→`12`, 8000→`14`: the software only offers these depending on status byte 8).
+Code (same as status byte 3): 125→`08` · 250→`04` · 500→`02` · 1000→`01` **[HW]** · 2000→`11` · 4000→`12` · 8000→`14` [RE].
+How many rates a receiver accepts depends on its tier (status byte 8). The official software enables one rate button per step
+(`0x432c73`) and maps the reported code back the same way (`0x4339ad`): tier `01` → 125–1000 Hz, **`02` → 125–2000 Hz**,
+`04` → 125–4000 Hz, `08` → 125–8000 Hz. The tier is reported by the receiver itself; the YDX-GM009 receiver reports `02`,
+so the official software offers up to 2000 Hz for this model. TMouseOpen offers 125–2000 Hz and shows 2000 Hz only when
+the receiver reports tier `02` or higher; 4000/8000 Hz belong to other receivers of the family and are not offered.
+
+Retries: the official software sends a frame, waits 60 ms, reads the ack once and, if it is still `00`, builds a **new frame
+with the next sequence number** and sends again (up to 4 times, loop at `0x437c61`). It never resends a frame with the same
+sequence number.
 
 ## Command 0x02: DPI [RE + HW]
 Two parts (`0x437631` and `0x437830`), 18 data bytes each:
@@ -42,7 +51,7 @@ Decoded the same way the official software does (`0x433937…`). The software on
 | 5 | 0 = on battery, 1 = charging, 2 = fully charged (the software forces 100%) [RE] |
 | 6 | lighting effect (see command 0x06) [RE] |
 | 7 | profile (0 = none) [RE] |
-| 8 | receiver tier: `02` → up to 1000 Hz; `04` → +2000; `08` → +4000 [RE] |
+| 8 | receiver tier: `01` → up to 1000 Hz, `02` → up to 2000 Hz, `04` → up to 4000 Hz, `08` → up to 8000 Hz [RE] (this receiver: `02`) |
 | 9 | sensor: `0x11` = PAW3311 [RE + CAP] |
 
 Arrives every ~5 s and ~20 ms after each command. In the startup capture it arrived ~50 ms after the GET of report 0x05. Hypothesis: while the mouse is asleep the receiver sends no status.

@@ -45,6 +45,11 @@ const RETRY_PAUSE: Duration = Duration::from_millis(250);
 const LINK_WAIT: Duration = Duration::from_secs(3);
 /// How long to look for a status report that confirms the change.
 const VERIFY_WAIT: Duration = Duration::from_millis(1500);
+/// A polling change is only trusted once a status report shows the new rate. If the mouse answers
+/// with the old rate, the command is sent again (with a fresh sequence number) up to this many rounds.
+const POLLING_ROUNDS: usize = 3;
+/// How long to wait for the status report that follows a polling command.
+const POLLING_VERIFY_WAIT: Duration = Duration::from_millis(2000);
 
 impl Worker {
     pub fn spawn(
@@ -169,10 +174,15 @@ impl Worker {
         Ok(None)
     }
 
-    /// SET one frame and wait for the ack, resending the same frame if the receiver stays silent.
-    fn send_frame(&mut self, dev: &mut dyn Backend, f: &[u8; REPORT_LEN]) -> std::io::Result<[u8; REPORT_LEN]> {
+    /// SET one frame and wait for the ack. Like the official software, a resend gets the next
+    /// sequence number (the firmware may drop a frame whose sequence it has already seen).
+    /// `f` is updated in place, so the caller logs the frame that was actually sent last.
+    fn send_frame(&mut self, dev: &mut dyn Backend, f: &mut [u8; REPORT_LEN]) -> std::io::Result<[u8; REPORT_LEN]> {
         let mut ack = [0u8; REPORT_LEN];
         for attempt in 1..=SEND_ATTEMPTS {
+            if attempt > 1 {
+                p::reseq(f, &mut self.seq);
+            }
             dev.set_feature(f)?;
             for _ in 0..ACK_TRIES {
                 std::thread::sleep(ACK_DELAY);
@@ -211,10 +221,13 @@ impl Worker {
                 return Ok(false);
             }
         };
+        if let Command::Polling(hz) = cmd {
+            return self.send_polling(dev, hz, label, frames);
+        }
         let mut out = Vec::new();
         let mut acked = true;
-        for f in frames {
-            let ack = self.send_frame(dev, &f)?;
+        for mut f in frames {
+            let ack = self.send_frame(dev, &mut f)?;
             out.push((f, ack));
             if ack[1] != 0x01 {
                 acked = false;
@@ -225,10 +238,6 @@ impl Worker {
         let mut ok = acked;
         if !acked {
             let want: Box<dyn Fn(&Status) -> bool> = match &cmd {
-                Command::Polling(hz) => {
-                    let code = p::polling_code(*hz).unwrap_or(0);
-                    Box::new(move |s| s.polling_code() == code)
-                }
                 Command::Dpi(c) => {
                     let active = c.active;
                     Box::new(move |s| s.dpi_stage() == active)
@@ -243,6 +252,66 @@ impl Worker {
             if self.watch_status(dev, VERIFY_WAIT, want)?.is_some() {
                 self.emit(Event::Log("no ack, but the status report confirms the change".into()));
                 ok = true;
+            }
+        }
+        self.emit(Event::Sent { label, frames: out, ok });
+        Ok(ok)
+    }
+
+    /// Forwards any status reports already queued, so they are not mistaken for an answer.
+    fn drain_status(&mut self, dev: &mut dyn Backend) -> std::io::Result<()> {
+        while let Some(data) = dev.read_input(0)? {
+            if let Some(st) = Status::parse(&data) {
+                self.emit(Event::Status(st));
+            }
+        }
+        Ok(())
+    }
+
+    /// Polling rate: the status report is the source of truth. The receiver can acknowledge a
+    /// rate change that the mouse has not taken yet (seen when switching to 1000 Hz from a lower
+    /// rate: the first command was acked but the mouse kept the old rate). So after each round
+    /// we wait for a status report and send the command again, with a fresh sequence number,
+    /// while the mouse still reports the old rate.
+    fn send_polling(&mut self, dev: &mut dyn Backend, hz: u16, label: String, frames: Vec<[u8; REPORT_LEN]>) -> std::io::Result<bool> {
+        let Some(mut frame) = frames.into_iter().next() else { return Ok(false) };
+        let code = frame[5];
+        let mut out = Vec::new();
+        let mut ok = false;
+        for round in 1..=POLLING_ROUNDS {
+            if round > 1 {
+                p::reseq(&mut frame, &mut self.seq);
+                self.emit(Event::Log(format!("mouse still reports the old rate, sending {hz} Hz again ({round}/{POLLING_ROUNDS})")));
+            }
+            self.drain_status(dev)?;
+            let ack = self.send_frame(dev, &mut frame)?;
+            out.push((frame, ack));
+            // Wait for the status report that follows the command.
+            let start = Instant::now();
+            let mut saw_status = false;
+            let mut confirmed = false;
+            while start.elapsed() < POLLING_VERIFY_WAIT {
+                if let Some(data) = dev.read_input(100)? {
+                    if let Some(st) = Status::parse(&data) {
+                        self.link_up = true;
+                        saw_status = true;
+                        self.emit(Event::Status(st));
+                        if st.polling_code() == code {
+                            confirmed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if confirmed {
+                ok = true;
+                break;
+            }
+            if !saw_status && ack[1] == 0x01 {
+                // Acknowledged and the mouse said nothing either way: trust the ack.
+                self.emit(Event::Log("acknowledged; no status report yet to confirm the new rate".into()));
+                ok = true;
+                break;
             }
         }
         self.emit(Event::Sent { label, frames: out, ok });
@@ -266,6 +335,11 @@ mod tests {
         status: [u8; 10],
         pending_status: bool,
         sets: usize,
+        /// Sequence numbers seen; a frame with a repeated one is dropped (acked, not applied).
+        seen: Vec<u8>,
+        drop_repeated_seq: bool,
+        /// Polling frames to ack but not apply (reproduces the "first 1000 Hz click" bug).
+        ignore_polling: usize,
     }
 
     impl Flaky {
@@ -278,6 +352,9 @@ mod tests {
                 status: [0x04, 0x01, 0x01, 0x02, 0x1e, 0, 0, 0, 0x02, 0x11],
                 pending_status: false,
                 sets: 0,
+                seen: Vec::new(),
+                drop_repeated_seq: false,
+                ignore_polling: 0,
             }
         }
         fn up(&self) -> bool {
@@ -293,6 +370,15 @@ mod tests {
             self.sets += 1;
             if f[2] == 0 {
                 return Ok(()); // firmware ignores sequence 0
+            }
+            if self.drop_repeated_seq && self.seen.contains(&f[2]) {
+                return Ok(());
+            }
+            self.seen.push(f[2]);
+            if f[1] == 0x04 && self.ignore_polling > 0 && self.up() {
+                self.ignore_polling -= 1;
+                self.pending_status = true; // answers with a status that still shows the old rate
+                return Ok(());
             }
             if self.up() && self.applies {
                 match f[1] {
@@ -364,6 +450,44 @@ mod tests {
         w.send(&mut dev, Command::Polling(250)).unwrap();
         assert!(result(&rx).0);
         assert_eq!(dev.sets, SEND_ATTEMPTS, "resent before falling back to the status check");
+    }
+
+    #[test]
+    fn polling_resent_when_mouse_keeps_old_rate() {
+        // Reported bug: from 500 Hz, the first "1000 Hz" was acked but the mouse stayed at 500 Hz.
+        let (mut w, rx) = worker();
+        w.link_up = true;
+        let mut dev = Flaky::new(0, true, true);
+        dev.ignore_polling = 1;
+        w.send(&mut dev, Command::Polling(1000)).unwrap();
+        assert_eq!(result(&rx), (true, 2), "resent once and then confirmed by the status report");
+        assert_eq!(dev.status[3], 0x01);
+    }
+
+    #[test]
+    fn resends_use_a_new_sequence_number() {
+        // If the firmware drops a repeated sequence number, resending the identical frame would never work.
+        let (mut w, rx) = worker();
+        w.link_up = true;
+        let mut dev = Flaky::new(0, true, true);
+        dev.drop_repeated_seq = true;
+        dev.ignore_polling = 1;
+        w.send(&mut dev, Command::Polling(1000)).unwrap();
+        assert!(result(&rx).0);
+        let mut uniq = dev.seen.clone();
+        uniq.dedup();
+        assert_eq!(uniq.len(), dev.seen.len(), "no sequence number was reused");
+        assert_eq!(dev.status[3], 0x01);
+    }
+
+    #[test]
+    fn polling_2000_applies() {
+        let (mut w, rx) = worker();
+        w.link_up = true;
+        let mut dev = Flaky::new(0, true, true);
+        w.send(&mut dev, Command::Polling(2000)).unwrap();
+        assert_eq!(result(&rx), (true, 1));
+        assert_eq!(dev.status[3], 0x11);
     }
 
     #[test]
