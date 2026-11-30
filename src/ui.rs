@@ -615,10 +615,13 @@ impl App {
                 .inner_margin(Margin::same(3))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let n = p::POLLING.len() as f32;
+                    // Only the rates this receiver accepts (status byte 8), like the official software.
+                    let max = self.status.and_then(|s| s.max_polling()).unwrap_or(1000);
+                    let rates: Vec<u16> = p::POLLING.iter().map(|(hz, _)| *hz).filter(|hz| *hz <= max).collect();
+                    let n = rates.len().max(1) as f32;
                     let w = ((ui.available_width() - 3.0 * (n - 1.0)) / n).floor();
                     ui.horizontal(|ui| {
-                        for (hz, _) in p::POLLING {
+                        for hz in rates {
                             let label = format!("{hz}");
                             let sel = self.polling_choice == hz;
                             let btn = egui::Button::new(RichText::new(label).strong().color(if sel { ON_ACCENT } else { MUTED }))
@@ -634,7 +637,8 @@ impl App {
                 });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let enabled = self.ready() && !self.busy;
+                let supported = self.status.is_some_and(|s| s.supports_polling(self.polling_choice));
+                let enabled = self.ready() && !self.busy && supported;
                 if ui.add_enabled(enabled, primary("Apply")).clicked() {
                     self.request(vec![Command::Polling(self.polling_choice)]);
                 }

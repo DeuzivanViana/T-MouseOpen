@@ -29,8 +29,26 @@ pub const PAW3311_DPI_MIN: u16 = 100;
 pub const PAW3311_DPI_MAX: u16 = 12000;
 pub const PAW3311_DPI_STEP: u16 = 100;
 
-/// Supported rates and their codes (the same code appears in status byte 3).
-pub const POLLING: [(u16, u8); 4] = [(125, 0x08), (250, 0x04), (500, 0x02), (1000, 0x01)];
+/// Rates for the YDX-GM009 and their codes (the same code appears in status byte 3).
+/// Index → code table at `0x437166` in GamingMS.exe. The official software also knows 4000 Hz (`0x12`)
+/// and 8000 Hz (`0x14`) for other receivers of the same family; they are left out on purpose because
+/// this receiver reports tier `02` (≤ 2000 Hz). 2000 Hz is only offered when the receiver reports
+/// tier `02` or higher (`Status::supports_polling`), the same rule as the official software
+/// (`0x432c73`, `0x4339ad`).
+pub const POLLING: [(u16, u8); 5] = [(125, 0x08), (250, 0x04), (500, 0x02), (1000, 0x01), (2000, 0x11)];
+
+/// Rewrites the sequence byte of an already built frame and recomputes its checksum.
+/// Used when a frame has to be resent: the official software never repeats a sequence
+/// number, it builds a new frame for every attempt (`0x437c61` loop).
+pub fn reseq(frame: &mut [u8; REPORT_LEN], seq: &mut u8) {
+    if *seq == 0 {
+        *seq = SEQ_START;
+    }
+    frame[2] = *seq;
+    *seq = next_seq(*seq);
+    frame[4] = 0;
+    frame[4] = checksum(frame);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtoError {
@@ -502,13 +520,22 @@ impl Status {
             _ => "unknown",
         }
     }
+    /// Highest rate the receiver says it accepts, from its tier (status byte 8). Same rule the
+    /// official software uses to enable its rate buttons: tier 1 → 4 buttons (≤1000 Hz),
+    /// 2 → 5 (≤2000), 4 → 6 (≤4000), 8 → 7 (≤8000). The YDX-GM009 receiver reports 2.
     pub fn max_polling(&self) -> Option<u16> {
         match self.raw[8] {
-            0x01 | 0x02 => Some(1000),
-            0x04 => Some(2000),
-            0x08 => Some(4000),
+            0x01 => Some(1000),
+            0x02 => Some(2000),
+            0x04 => Some(4000),
+            0x08 => Some(8000),
             _ => None,
         }
+    }
+
+    /// Whether this receiver accepts `hz`. Unknown tiers only allow the classic 125–1000 Hz.
+    pub fn supports_polling(&self, hz: u16) -> bool {
+        polling_code(hz).is_ok() && hz <= self.max_polling().unwrap_or(1000)
     }
     pub fn sensor_name(&self) -> String {
         let n = match self.raw[9] {
@@ -679,13 +706,44 @@ mod tests {
     }
 
     #[test]
+    fn polling_2000_frame() {
+        let mut seq = 5;
+        let f = build(&Command::Polling(2000), &mut seq).unwrap();
+        // 06 + 04 + 05 + 01 + 11 = 0x21
+        assert_eq!(&f[0][..6], &[0x06, 0x04, 0x05, 0x01, 0x21, 0x11]);
+        let st = Status::parse(&[0x04, 1, 0, 0x11, 0x1e, 0, 0, 0, 0x02, 0x11]).unwrap();
+        assert_eq!(st.polling_hz(), Some(2000));
+    }
+
+    #[test]
+    fn reseq_rewrites_sequence_and_checksum() {
+        let mut seq = 9;
+        let mut f = build(&Command::Polling(250), &mut seq).unwrap()[0];
+        assert_eq!(&f[..6], &[0x06, 0x04, 0x09, 0x01, 0x18, 0x04]);
+        p_reseq_check(&mut f, &mut seq);
+        assert_eq!(&f[..6], &[0x06, 0x04, 0x0a, 0x01, 0x19, 0x04]);
+        let mut seq = 255;
+        reseq(&mut f, &mut seq);
+        assert_eq!(f[2], 255);
+        assert_eq!(seq, SEQ_START, "never wraps to 0");
+    }
+
+    fn p_reseq_check(f: &mut [u8; REPORT_LEN], seq: &mut u8) {
+        reseq(f, seq);
+        let mut c = *f;
+        c[4] = 0;
+        assert_eq!(f[4], checksum(&c));
+    }
+
+    #[test]
     fn status_decode() {
         let s = Status::parse(&[0x04, 0x01, 0x03, 0x02, 0x1e, 0x00, 0x00, 0x00, 0x02, 0x11, 0, 0]).unwrap();
         assert_eq!(s.polling_hz(), Some(500));
         assert_eq!(s.battery(), 30);
         assert_eq!(s.dpi_stage(), 3);
         assert_eq!(s.sensor_name(), "PAW3311");
-        assert_eq!(s.max_polling(), Some(1000));
+        assert_eq!(s.max_polling(), Some(2000), "tier 02 = up to 2000 Hz, like the official software");
+        assert!(s.supports_polling(2000) && !s.supports_polling(4000));
         assert!(Status::parse(&[0x05; 32]).is_none());
         assert!(Status::parse(&[0x04, 1, 2]).is_none());
         let full = Status::parse(&[0x04, 1, 0, 2, 0x28, 2, 0, 0, 2, 0x11]).unwrap();
