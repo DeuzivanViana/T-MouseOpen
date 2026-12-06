@@ -35,6 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: debian:trixie
+    defaults:
+      run:
+        # The container's default is sh (dash); use bash with -eo pipefail.
+        shell: bash
     env:
       CARGO_TERM_COLOR: always
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
