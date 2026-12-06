@@ -100,8 +100,8 @@ jobs:
 
       - name: Upload to the release
         if: env.TAG != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          apt-get install -y --no-install-recommends gh
-          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: dist/*
+          overwrite_files: true
