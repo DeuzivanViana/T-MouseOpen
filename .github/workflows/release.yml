@@ -76,7 +76,7 @@ jobs:
       - name: Package ELF
         id: pkg
         run: |
-          VERSION="${TAG:-$(git rev-parse --short HEAD)}"
+          VERSION="${TAG:-${GITHUB_SHA::7}}"
           NAME="tmouseopen-${VERSION}-debian13-x86_64"
           mkdir -p dist
           cp target/release/tmouseopen "dist/${NAME}"
