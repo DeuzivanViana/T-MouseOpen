@@ -1,0 +1,103 @@
+name: Release (Debian 13 Trixie)
+
+# Builds a release binary inside a Debian 13 (Trixie) container and attaches it,
+# as a plain ELF executable, to the GitHub release that triggered the run.
+#
+# - Publishing a release (with a new or existing tag) builds and uploads the binary.
+# - Pull requests that touch the build only compile it, as a check (nothing is uploaded to a release).
+# - "Run workflow" (manual) builds a given tag and uploads it to that tag's release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and upload to (e.g. v0.5.0)"
+        required: true
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build x86_64 (debian:trixie)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    env:
+      CARGO_TERM_COLOR: always
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config file
+
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Install Rust (stable, >= 1.95; Trixie's rustc is too old for egui 0.37)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: trixie-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: trixie-cargo-
+
+      - name: Test
+        run: cargo test --locked --release
+
+      - name: Build release
+        run: cargo build --locked --release
+
+      - name: Package ELF
+        id: pkg
+        run: |
+          VERSION="${TAG:-$(git rev-parse --short HEAD)}"
+          NAME="tmouseopen-${VERSION}-debian13-x86_64"
+          mkdir -p dist
+          cp target/release/tmouseopen "dist/${NAME}"
+          chmod 755 "dist/${NAME}"
+          (cd dist && sha256sum "${NAME}" > "${NAME}.sha256")
+          file "dist/${NAME}"
+          echo "Max glibc symbol version required:"
+          objdump -T "dist/${NAME}" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the binary as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Upload to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apt-get install -y --no-install-recommends gh
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
