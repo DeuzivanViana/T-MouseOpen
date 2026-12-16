@@ -7,7 +7,7 @@ ripple control, lift-off), sleep timer, button debounce and lighting, and can re
 
 ![TMouseOpen main window](docs/screenshot.png)
 
-| Buttons & LED | Sensor & power (applied, log open) | Lighting |
+| Buttons | Sensor & power | Lighting |
 |---|---|---|
 | ![buttons](docs/screenshot-buttons.png) | ![sensor](docs/screenshot-sensor.png) | ![lighting](docs/screenshot-lighting.png) |
 
@@ -18,13 +18,13 @@ ripple control, lift-off), sleep timer, button debounce and lighting, and can re
 *Screenshots taken with `--demo` (simulated mouse) on Xvfb; no hardware was touched.*
 
 ## Interface
-- **Stat tiles** at the top: polling rate (with the receiver's maximum), active DPI and stage, battery level and charge state, sensor and firmware.
-- **Performance**: polling rate (segmented control: 125 / 250 / 500 / 1000 Hz) and the 7 DPI stages (on/off switch, click a number to make it active, DPI picker, bar relative to 12000 DPI).
-- **Buttons & LED**: function of each of the 6 buttons (left, right, middle, back, forward, DPI loop) and the LED color of each DPI stage.
+- **Sidebar**: the pages, a battery card (level and charge state) and the connection line; the page header shows the sensor and firmware.
+- **Performance**: readout tiles (polling rate with the receiver's maximum, active DPI and stage, last applied lift-off), polling rate (segmented control with the rates this receiver accepts, up to 2000 Hz) and the 7 DPI stages (on/off switch, click a number to make it active, DPI picker, LED color of the stage).
+- **Buttons**: function of each of the 6 buttons (left, right, middle, back, forward, DPI loop) and the LED color of each DPI stage.
 - **Sensor & power**: angle snap, motion sync, ripple control, lift-off distance (1/2 mm), sleep timer (1–8 min), LED off while moving and button debounce (0–30 ms).
-- **Lighting**: effect (off, colorful streaming, breathing, steady, neon, snake, colorful steady, wave), speed, brightness and direction; the tile shows the effect the mouse reports.
+- **Lighting**: effect (off, colorful streaming, breathing, steady, neon, snake, colorful steady, wave), speed, brightness and direction; the card shows the effect the mouse reports.
 - **Device**: receiver details and **Restore factory settings** (two confirmations).
-- **Status bar**: connection pill, result of the last command and a collapsible log with every frame sent and acknowledged.
+- **Status bar**: result of the last command and a collapsible log with every frame sent and acknowledged.
 
 ## Where the commands come from
 The commands beyond polling and DPI were recovered by static reverse engineering of the official
@@ -125,5 +125,5 @@ version (`~/.config/ydx-mouse/`) are picked up automatically.
 | `src/worker.rs` | device thread: sends commands, waits for acks, reads status, reconnects |
 | `src/state.rs` | saved settings |
 | `src/privs.rs` | `sudo -E` support: open the receiver, then drop root |
-| `src/ui.rs` | egui UI (dark monochrome theme, stat tiles, tabs for performance, buttons, sensor, lighting and device) |
+| `src/ui.rs` | egui UI ("Graphite" layout: dark monochrome theme, sidebar with pages and battery, readout tiles, cards for performance, buttons, sensor, lighting and device) |
 | `PROTOCOL.md` | what is known about the protocol, with confidence levels |
