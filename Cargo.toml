@@ -1,6 +1,6 @@
 [package]
 name = "tmouseopen"
-version = "5.0.0"
+version = "0.5.0"
 edition = "2021"
 description = "Linux configurator for the Titorion YDX-GM009 mouse (04f3:026f receiver)"
 license = "MIT"
